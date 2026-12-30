@@ -24,7 +24,9 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -60,6 +62,7 @@ import com.minesweeper.offline.model.BoardState
 import com.minesweeper.offline.model.BoardTheme
 import com.minesweeper.offline.model.Difficulty
 import com.minesweeper.offline.model.DifficultyStats
+import com.minesweeper.offline.model.EndgameSlot
 import com.minesweeper.offline.model.GameSettings
 import com.minesweeper.offline.model.GameStatus
 import com.minesweeper.offline.model.MatchRecord
@@ -71,11 +74,14 @@ import kotlin.math.roundToInt
 fun DifficultyDialog(
     currentConfig: BoardConfig,
     statsMap: Map<Difficulty, DifficultyStats>,
+    savedEndgames: List<EndgameSlot>,
     initialCustomRows: Int,
     initialCustomCols: Int,
     initialCustomMines: Int,
     palette: MinesweeperPalette,
     onSelectPreset: (Difficulty) -> Unit,
+    onResumeDifficultyEndgame: (Difficulty) -> Unit,
+    onOpenEndgames: () -> Unit,
     onStartCustom: (Int, Int, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -100,6 +106,7 @@ fun DifficultyDialog(
             listOf(Difficulty.BEGINNER, Difficulty.INTERMEDIATE, Difficulty.EXPERT).forEach { diff ->
                 val isSelected = currentConfig.difficulty == diff
                 val bestTime = statsMap[diff]?.bestTimeSeconds
+                val diffEndgame = savedEndgames.firstOrNull { it.difficulty == diff }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -129,7 +136,32 @@ fun DifficultyDialog(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (bestTime != null) {
+                        if (diffEndgame != null) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(palette.accent)
+                                    .clickable { onResumeDifficultyEndgame(diff) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    tint = palette.onAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = "继续残局 ${diffEndgame.progressPercent}%",
+                                    color = palette.onAccent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                        } else if (bestTime != null) {
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(99.dp))
@@ -243,6 +275,33 @@ fun DifficultyDialog(
                     ) {
                         Text("开始自定义对局", fontWeight = FontWeight.SemiBold)
                     }
+                }
+            }
+
+            if (savedEndgames.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.surfaceVariant)
+                        .border(1.dp, palette.divider, RoundedCornerShape(10.dp))
+                        .clickable(onClick = onOpenEndgames)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "查看全部未完残局（${savedEndgames.size} 个）",
+                        color = palette.accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
                 }
             }
         }
@@ -827,8 +886,8 @@ fun RulesDialog(
                 palette = palette
             )
             RuleItem(
-                title = "6. 纯离线与数据备份",
-                desc = "本应用无需联网权限、完全离线运行。对局进度会自动保存；可通过顶栏备份按钮导出备份文件或口令，卸载重装与换手机均可保留对战数据。未使用“提示”获胜时可刷新个人最佳用时。",
+                title = "6. 残局继续、离线与备份",
+                desc = "本应用无需联网权限、完全离线运行。切换难度/重开或手动存档会自动保留多槽位未完残局；踩雷后支持「撤回踩雷 · 残局继续」（不刷新最佳纪录）。可通过顶栏备份按钮导出文件或口令跨机迁移。",
                 palette = palette
             )
         }
@@ -913,7 +972,9 @@ fun RestartConfirmDialog(
 fun GameResultCard(
     board: BoardState,
     isNewRecord: Boolean,
+    canContinueAfterLoss: Boolean,
     palette: MinesweeperPalette,
+    onContinueAfterLoss: () -> Unit,
     onInspectBoard: () -> Unit,
     onPlayAgain: () -> Unit,
     modifier: Modifier = Modifier
@@ -979,10 +1040,41 @@ fun GameResultCard(
                 ResultMetric("难度", board.config.difficulty.label, palette)
                 ResultMetric("用时", formatDuration(board.elapsedSeconds), palette)
                 ResultMetric("安全格", "${board.revealedCount}/${board.safeCellCount}", palette)
-                ResultMetric("提示", "${board.hintsUsed}次", palette)
+                if (board.continuesUsed > 0) {
+                    ResultMetric("续命", "${board.continuesUsed}次", palette)
+                } else {
+                    ResultMetric("提示", "${board.hintsUsed}次", palette)
+                }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            if (!isWon && canContinueAfterLoss) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Button(
+                    onClick = onContinueAfterLoss,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFF97316),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Undo,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("撤回踩雷 · 残局继续", fontWeight = FontWeight.Bold)
+                }
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "回到踩雷前一刻并标记雷位（使用续命不刷新最佳纪录）",
+                    color = palette.textSecondary,
+                    fontSize = 10.sp
+                )
+            }
+
+            Spacer(modifier = Modifier.height(if (!isWon && canContinueAfterLoss) 10.dp else 16.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

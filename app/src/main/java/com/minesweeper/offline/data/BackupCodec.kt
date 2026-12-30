@@ -5,6 +5,8 @@ import com.minesweeper.offline.model.BackupSnapshot
 import com.minesweeper.offline.model.BoardTheme
 import com.minesweeper.offline.model.Difficulty
 import com.minesweeper.offline.model.DifficultyStats
+import com.minesweeper.offline.model.EndgameSlot
+import com.minesweeper.offline.model.EndgameSource
 import com.minesweeper.offline.model.GameSettings
 import com.minesweeper.offline.model.GameStatus
 import com.minesweeper.offline.model.MatchRecord
@@ -17,9 +19,11 @@ import java.util.zip.GZIPOutputStream
 object BackupCodec {
 
     const val BACKUP_FORMAT = "minesweeper-offline-backup"
-    const val CURRENT_SCHEMA_VERSION = 1
+    const val CURRENT_SCHEMA_VERSION = 2
     const val TRANSFER_CODE_PREFIX = "MSBAK1:"
+    const val ENDGAME_CODE_PREFIX = "MSEG1:"
     const val MAX_HISTORY_SIZE = 100
+    const val MAX_ENDGAME_SLOTS = 20
     private const val MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024
 
     private const val BASE64URL_ALPHABET =
@@ -37,15 +41,16 @@ object BackupCodec {
 
     fun encodeToFileJson(snapshot: BackupSnapshot, pretty: Boolean = true): String {
         val normalized = normalizeSnapshot(snapshot)
-        val payloadCompact = encodePayloadJson(normalized, pretty = false)
+        val version = CURRENT_SCHEMA_VERSION
+        val payloadCompact = encodePayloadJson(normalized, schemaVersion = version, pretty = false)
         val checksum = crc32Hex8(payloadCompact.toByteArray(Charsets.UTF_8))
 
         val root = linkedMapOf<String, Any?>(
             "format" to BACKUP_FORMAT,
-            "version" to CURRENT_SCHEMA_VERSION,
+            "version" to version,
             "exportedAtMs" to normalized.exportedAtMs,
             "checksum" to checksum,
-            "payload" to payloadToMap(normalized)
+            "payload" to payloadToMap(normalized, schemaVersion = version)
         )
         return JsonWriter.write(root, pretty = pretty)
     }
@@ -80,7 +85,8 @@ object BackupCodec {
 
             val parsedSnapshot = parsePayloadMap(payloadMap, version, exportedAtMs)
             val actualChecksum = crc32Hex8(
-                encodePayloadJson(parsedSnapshot, pretty = false).toByteArray(Charsets.UTF_8)
+                encodePayloadJson(parsedSnapshot, schemaVersion = version, pretty = false)
+                    .toByteArray(Charsets.UTF_8)
             )
             if (actualChecksum != expectedChecksum) {
                 throw IllegalArgumentException("数据校验失败，文件可能已损坏或被修改")
@@ -94,7 +100,14 @@ object BackupCodec {
                     null
                 }
             }
-            parsedSnapshot.copy(activeGameRaw = validActiveGame)
+            val validEndgames = parsedSnapshot.savedEndgames.filter { slot ->
+                val board = MinesweeperEngine.deserialize(slot.boardRaw)
+                board != null && board.status == GameStatus.PLAYING && board.minesPlaced
+            }
+            parsedSnapshot.copy(
+                activeGameRaw = validActiveGame,
+                savedEndgames = validEndgames
+            )
         }
     }
 
@@ -150,12 +163,79 @@ object BackupCodec {
         }
     }
 
+    fun encodeEndgameCode(slot: EndgameSlot): String {
+        val compactJson = JsonWriter.write(endgameSlotToMap(slot), pretty = false)
+        val compressed = gzipCompress(compactJson.toByteArray(Charsets.UTF_8))
+        val crc = crc32Hex8(compressed)
+        return "$ENDGAME_CODE_PREFIX$crc.${base64UrlEncode(compressed)}"
+    }
+
+    fun decodeEndgameCode(raw: String): Result<EndgameSlot> {
+        return runCatching {
+            val cleaned = raw.filterNot { it.isWhitespace() }
+            if (!cleaned.startsWith(ENDGAME_CODE_PREFIX)) {
+                throw IllegalArgumentException("残局码无效，请以 $ENDGAME_CODE_PREFIX 开头")
+            }
+            val body = cleaned.removePrefix(ENDGAME_CODE_PREFIX)
+            val dotIndex = body.indexOf('.')
+            if (dotIndex != 8 || dotIndex != body.lastIndexOf('.')) {
+                throw IllegalArgumentException("残局码结构不完整，请确认复制完整")
+            }
+            val expectedCrc = body.substring(0, 8).lowercase()
+            if (!expectedCrc.all { it in '0'..'9' || it in 'a'..'f' }) {
+                throw IllegalArgumentException("残局码校验码无效")
+            }
+            val compressed = base64UrlDecode(body.substring(dotIndex + 1))
+                ?: throw IllegalArgumentException("残局码编码损坏，请确认没有漏字符")
+            if (crc32Hex8(compressed) != expectedCrc) {
+                throw IllegalArgumentException("残局码校验失败，请确认复制完整")
+            }
+            val json = gzipDecompress(compressed, MAX_DECOMPRESSED_BYTES).toString(Charsets.UTF_8)
+            val map = JsonParser(json).parse() as? Map<*, *>
+                ?: throw IllegalArgumentException("残局码内容格式错误")
+            val slot = parseEndgameSlot(map)
+            val board = MinesweeperEngine.deserialize(slot.boardRaw)
+            if (board == null || board.status != GameStatus.PLAYING || !board.minesPlaced) {
+                throw IllegalArgumentException("残局棋盘数据无效或已结束")
+            }
+            slot
+        }
+    }
+
+    fun encodeEndgameSlotsJson(slots: List<EndgameSlot>): String {
+        val trimmed = slots
+            .distinctBy { it.id }
+            .sortedByDescending { it.savedAtMs }
+            .take(MAX_ENDGAME_SLOTS)
+        return JsonWriter.write(trimmed.map { endgameSlotToMap(it) }, pretty = false)
+    }
+
+    fun decodeEndgameSlotsJson(raw: String?): List<EndgameSlot> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val list = JsonParser(raw).parse() as? List<*> ?: return emptyList()
+            list.mapNotNull { item ->
+                val map = item as? Map<*, *> ?: return@mapNotNull null
+                val slot = runCatching { parseEndgameSlot(map) }.getOrNull() ?: return@mapNotNull null
+                val board = MinesweeperEngine.deserialize(slot.boardRaw)
+                if (board != null && board.status == GameStatus.PLAYING && board.minesPlaced) {
+                    slot
+                } else {
+                    null
+                }
+            }
+                .distinctBy { it.id }
+                .sortedByDescending { it.savedAtMs }
+                .take(MAX_ENDGAME_SLOTS)
+        }.getOrDefault(emptyList())
+    }
+
     fun encodeMatchHistoryJson(records: List<MatchRecord>): String {
         val trimmed = records
             .distinctBy { it.id }
             .sortedByDescending { it.timestampMs }
             .take(MAX_HISTORY_SIZE)
-        return JsonWriter.write(trimmed.map { matchRecordToMap(it) }, pretty = false)
+        return JsonWriter.write(trimmed.map { matchRecordToMap(it, schemaVersion = CURRENT_SCHEMA_VERSION) }, pretty = false)
     }
 
     fun decodeMatchHistoryJson(raw: String?): List<MatchRecord> {
@@ -223,6 +303,20 @@ object BackupCodec {
             incoming.activeGameRaw
         }
 
+        val mergedEndgamesMap = LinkedHashMap<String, EndgameSlot>()
+        for (slot in local.savedEndgames) {
+            mergedEndgamesMap[slot.id] = slot
+        }
+        for (slot in incoming.savedEndgames) {
+            val existing = mergedEndgamesMap[slot.id]
+            if (existing == null || slot.savedAtMs > existing.savedAtMs) {
+                mergedEndgamesMap[slot.id] = slot
+            }
+        }
+        val mergedEndgames = mergedEndgamesMap.values
+            .sortedByDescending { it.savedAtMs }
+            .take(MAX_ENDGAME_SLOTS)
+
         return BackupSnapshot(
             schemaVersion = CURRENT_SCHEMA_VERSION,
             exportedAtMs = maxOf(local.exportedAtMs, incoming.exportedAtMs),
@@ -232,7 +326,8 @@ object BackupCodec {
             customRows = if (isFreshLocal) incoming.customRows else local.customRows,
             customCols = if (isFreshLocal) incoming.customCols else local.customCols,
             customMines = if (isFreshLocal) incoming.customMines else local.customMines,
-            activeGameRaw = mergedActiveGame
+            activeGameRaw = mergedActiveGame,
+            savedEndgames = mergedEndgames
         )
     }
 
@@ -281,6 +376,8 @@ object BackupCodec {
             val c2 = if (remaining >= 3) decodeBase64Char(input[inIdx + 2]) else 0
             val c3 = if (remaining >= 4) decodeBase64Char(input[inIdx + 3]) else 0
             if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return null
+            if (remaining == 2 && (c1 and 0x0F) != 0) return null
+            if (remaining == 3 && (c2 and 0x03) != 0) return null
 
             val triple = (c0 shl 18) or (c1 shl 12) or (c2 shl 6) or c3
             out[outIdx++] = ((triple ushr 16) and 0xFF).toByte()
@@ -304,8 +401,8 @@ object BackupCodec {
     // Payload Mapping & Canonical Serialization
     // -------------------------------------------------------------------------
 
-    private fun encodePayloadJson(snapshot: BackupSnapshot, pretty: Boolean): String {
-        return JsonWriter.write(payloadToMap(snapshot), pretty = pretty)
+    private fun encodePayloadJson(snapshot: BackupSnapshot, schemaVersion: Int, pretty: Boolean): String {
+        return JsonWriter.write(payloadToMap(snapshot, schemaVersion), pretty = pretty)
     }
 
     private fun normalizeSnapshot(snapshot: BackupSnapshot): BackupSnapshot {
@@ -317,6 +414,10 @@ object BackupCodec {
             .distinctBy { it.id }
             .sortedByDescending { it.timestampMs }
             .take(MAX_HISTORY_SIZE)
+        val endgamesNormalized = snapshot.savedEndgames
+            .distinctBy { it.id }
+            .sortedByDescending { it.savedAtMs }
+            .take(MAX_ENDGAME_SLOTS)
         val safeRows = snapshot.customRows.coerceIn(6, 30)
         val safeCols = snapshot.customCols.coerceIn(6, 24)
         val maxMines = (safeRows * safeCols - 9).coerceAtLeast(1).coerceAtMost(250)
@@ -328,11 +429,12 @@ object BackupCodec {
             customRows = safeRows,
             customCols = safeCols,
             customMines = safeMines,
-            activeGameRaw = snapshot.activeGameRaw?.takeIf { it.isNotBlank() }
+            activeGameRaw = snapshot.activeGameRaw?.takeIf { it.isNotBlank() },
+            savedEndgames = endgamesNormalized
         )
     }
 
-    private fun payloadToMap(snapshot: BackupSnapshot): Map<String, Any?> {
+    private fun payloadToMap(snapshot: BackupSnapshot, schemaVersion: Int): Map<String, Any?> {
         val statsMap = linkedMapOf<String, Any?>()
         for (diff in Difficulty.entries) {
             val s = snapshot.stats[diff] ?: DifficultyStats()
@@ -363,29 +465,61 @@ object BackupCodec {
             .distinctBy { it.id }
             .sortedByDescending { it.timestampMs }
             .take(MAX_HISTORY_SIZE)
-            .map { matchRecordToMap(it) }
+            .map { matchRecordToMap(it, schemaVersion) }
 
-        return linkedMapOf(
+        val map = linkedMapOf<String, Any?>(
             "stats" to statsMap,
             "matchHistory" to historyList,
             "settings" to settingsMap,
             "customConfig" to customConfig,
             "activeGame" to snapshot.activeGameRaw
         )
+        if (schemaVersion >= 2) {
+            map["savedEndgames"] = snapshot.savedEndgames
+                .distinctBy { it.id }
+                .sortedByDescending { it.savedAtMs }
+                .take(MAX_ENDGAME_SLOTS)
+                .map { endgameSlotToMap(it) }
+        }
+        return map
     }
 
-    private fun matchRecordToMap(record: MatchRecord): Map<String, Any?> = linkedMapOf(
-        "id" to record.id,
-        "timestampMs" to record.timestampMs,
-        "difficulty" to record.difficulty.name,
-        "rows" to record.rows,
-        "cols" to record.cols,
-        "mineCount" to record.mineCount,
-        "won" to record.won,
-        "elapsedSeconds" to record.elapsedSeconds,
-        "hintsUsed" to record.hintsUsed,
-        "revealedSafeCells" to record.revealedSafeCells,
-        "totalSafeCells" to record.totalSafeCells
+    private fun matchRecordToMap(record: MatchRecord, schemaVersion: Int): Map<String, Any?> {
+        val map = linkedMapOf<String, Any?>(
+            "id" to record.id,
+            "timestampMs" to record.timestampMs,
+            "difficulty" to record.difficulty.name,
+            "rows" to record.rows,
+            "cols" to record.cols,
+            "mineCount" to record.mineCount,
+            "won" to record.won,
+            "elapsedSeconds" to record.elapsedSeconds,
+            "hintsUsed" to record.hintsUsed,
+            "revealedSafeCells" to record.revealedSafeCells,
+            "totalSafeCells" to record.totalSafeCells
+        )
+        if (schemaVersion >= 2) {
+            map["continuesUsed"] = record.continuesUsed.coerceAtLeast(0)
+        }
+        return map
+    }
+
+    private fun endgameSlotToMap(slot: EndgameSlot): Map<String, Any?> = linkedMapOf(
+        "id" to slot.id,
+        "title" to slot.title,
+        "source" to slot.source.name,
+        "savedAtMs" to slot.savedAtMs,
+        "difficulty" to slot.difficulty.name,
+        "rows" to slot.rows,
+        "cols" to slot.cols,
+        "mineCount" to slot.mineCount,
+        "elapsedSeconds" to slot.elapsedSeconds.coerceAtLeast(0),
+        "hintsUsed" to slot.hintsUsed.coerceAtLeast(0),
+        "continuesUsed" to slot.continuesUsed.coerceAtLeast(0),
+        "revealedSafeCells" to slot.revealedSafeCells.coerceAtLeast(0),
+        "totalSafeCells" to slot.totalSafeCells.coerceAtLeast(0),
+        "remainingMines" to slot.remainingMines,
+        "boardRaw" to slot.boardRaw
     )
 
     private fun parsePayloadMap(
@@ -449,6 +583,20 @@ object BackupCodec {
             else -> throw IllegalArgumentException("备份数据 activeGame 字段类型无效")
         }
 
+        val savedEndgames = if (version >= 2) {
+            val endgamesRaw = payload["savedEndgames"] as? List<*> ?: emptyList<Any>()
+            endgamesRaw.map { entry ->
+                val map = entry as? Map<*, *>
+                    ?: throw IllegalArgumentException("备份残局记录格式错误")
+                parseEndgameSlot(map)
+            }
+                .distinctBy { it.id }
+                .sortedByDescending { it.savedAtMs }
+                .take(MAX_ENDGAME_SLOTS)
+        } else {
+            emptyList()
+        }
+
         return BackupSnapshot(
             schemaVersion = version,
             exportedAtMs = exportedAtMs,
@@ -458,7 +606,8 @@ object BackupCodec {
             customRows = rows,
             customCols = cols,
             customMines = mines,
-            activeGameRaw = activeGameRaw
+            activeGameRaw = activeGameRaw,
+            savedEndgames = savedEndgames
         )
     }
 
@@ -477,6 +626,7 @@ object BackupCodec {
         val won = map["won"] as? Boolean ?: false
         val elapsedSeconds = (map.intValue("elapsedSeconds") ?: 0).coerceAtLeast(0)
         val hintsUsed = (map.intValue("hintsUsed") ?: 0).coerceAtLeast(0)
+        val continuesUsed = (map.intValue("continuesUsed") ?: 0).coerceAtLeast(0)
         val totalSafeCells = (map.intValue("totalSafeCells") ?: (rows * cols - mineCount)).coerceAtLeast(0)
         val revealedSafeCells = (map.intValue("revealedSafeCells") ?: 0).coerceIn(0, totalSafeCells)
 
@@ -491,7 +641,52 @@ object BackupCodec {
             elapsedSeconds = elapsedSeconds,
             hintsUsed = hintsUsed,
             revealedSafeCells = revealedSafeCells,
-            totalSafeCells = totalSafeCells
+            totalSafeCells = totalSafeCells,
+            continuesUsed = continuesUsed
+        )
+    }
+
+    private fun parseEndgameSlot(map: Map<*, *>): EndgameSlot {
+        val id = (map["id"] as? String)?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("残局记录缺少 ID")
+        val savedAtMs = map.longValue("savedAtMs")
+            ?: throw IllegalArgumentException("残局记录缺少保存时间")
+        val diffName = map["difficulty"] as? String
+            ?: throw IllegalArgumentException("残局记录缺少难度")
+        val difficulty = runCatching { Difficulty.valueOf(diffName) }
+            .getOrElse { throw IllegalArgumentException("未知难度: $diffName") }
+        val sourceName = map["source"] as? String ?: EndgameSource.AUTO_ARCHIVED.name
+        val source = runCatching { EndgameSource.valueOf(sourceName) }.getOrDefault(EndgameSource.AUTO_ARCHIVED)
+        val rows = (map.intValue("rows") ?: difficulty.rows).coerceIn(4, 40)
+        val cols = (map.intValue("cols") ?: difficulty.cols).coerceIn(4, 30)
+        val mineCount = (map.intValue("mineCount") ?: difficulty.mines).coerceIn(1, (rows * cols - 1).coerceAtLeast(1))
+        val title = (map["title"] as? String)?.takeIf { it.isNotBlank() }
+            ?: "${difficulty.label} · ${cols}×${rows}"
+        val elapsedSeconds = (map.intValue("elapsedSeconds") ?: 0).coerceAtLeast(0)
+        val hintsUsed = (map.intValue("hintsUsed") ?: 0).coerceAtLeast(0)
+        val continuesUsed = (map.intValue("continuesUsed") ?: 0).coerceAtLeast(0)
+        val totalSafeCells = (map.intValue("totalSafeCells") ?: (rows * cols - mineCount)).coerceAtLeast(0)
+        val revealedSafeCells = (map.intValue("revealedSafeCells") ?: 0).coerceIn(0, totalSafeCells)
+        val remainingMines = map.intValue("remainingMines") ?: mineCount
+        val boardRaw = (map["boardRaw"] as? String)?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("残局记录缺少棋盘数据")
+
+        return EndgameSlot(
+            id = id,
+            title = title,
+            source = source,
+            savedAtMs = savedAtMs,
+            difficulty = difficulty,
+            rows = rows,
+            cols = cols,
+            mineCount = mineCount,
+            elapsedSeconds = elapsedSeconds,
+            hintsUsed = hintsUsed,
+            continuesUsed = continuesUsed,
+            revealedSafeCells = revealedSafeCells,
+            totalSafeCells = totalSafeCells,
+            remainingMines = remainingMines,
+            boardRaw = boardRaw
         )
     }
 

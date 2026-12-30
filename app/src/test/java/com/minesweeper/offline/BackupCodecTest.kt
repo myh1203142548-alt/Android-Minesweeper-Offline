@@ -7,8 +7,11 @@ import com.minesweeper.offline.model.BoardConfig
 import com.minesweeper.offline.model.BoardTheme
 import com.minesweeper.offline.model.Difficulty
 import com.minesweeper.offline.model.DifficultyStats
+import com.minesweeper.offline.model.EndgameSlot
+import com.minesweeper.offline.model.EndgameSource
 import com.minesweeper.offline.model.GameSettings
 import com.minesweeper.offline.model.MatchRecord
+import java.util.zip.CRC32
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -197,6 +200,109 @@ class BackupCodecTest {
         assertEquals(listOf("id_3", "id_2", "id_1"), merged.matchHistory.map { it.id })
         // Local device already had games, so keep local theme preference
         assertEquals(BoardTheme.MIDNIGHT_DARK, merged.settings.theme)
+    }
+
+    @Test
+    fun endgameCodeRoundTripAndTamperRejection() {
+        val slot = createSampleEndgameSlot("eg_share_1", savedAtMs = 1_760_000_010_000L, source = EndgameSource.MANUAL_SAVE)
+        val code = BackupCodec.encodeEndgameCode(slot)
+        assertTrue(code.startsWith(BackupCodec.ENDGAME_CODE_PREFIX))
+
+        // Should tolerate wrapping whitespace and newlines
+        val wrapped = code.chunked(22).joinToString("\n ")
+        val decoded = BackupCodec.decodeEndgameCode(wrapped)
+        assertTrue("Expected success, got ${decoded.exceptionOrNull()}", decoded.isSuccess)
+        val restored = decoded.getOrThrow()
+        assertEquals(slot, restored)
+
+        // Tampered / truncated codes must fail validation
+        assertTrue(BackupCodec.decodeEndgameCode(code.dropLast(4)).isFailure)
+        val flipped = if (code.last() == 'A') 'B' else 'A'
+        assertTrue(BackupCodec.decodeEndgameCode(code.dropLast(1) + flipped).isFailure)
+        assertTrue(BackupCodec.decodeEndgameCode("MSBAK1:00000000.AAAA").isFailure)
+    }
+
+    @Test
+    fun endgameSlotsJsonRoundTripFiltersInvalidBoards() {
+        val valid = createSampleEndgameSlot("eg_valid", savedAtMs = 2000L, source = EndgameSource.AUTO_ARCHIVED)
+        val invalid = valid.copy(id = "eg_bad", savedAtMs = 3000L, boardRaw = "CORRUPT_BOARD")
+        val json = BackupCodec.encodeEndgameSlotsJson(listOf(valid, invalid))
+        val decoded = BackupCodec.decodeEndgameSlotsJson(json)
+        assertEquals(1, decoded.size)
+        assertEquals("eg_valid", decoded[0].id)
+    }
+
+    @Test
+    fun v1BackupRemainsBackwardCompatibleWithV2Decoder() {
+        val v1PayloadCompact = "{" +
+            "\"stats\":{" +
+            "\"BEGINNER\":{\"played\":2,\"won\":1,\"currentStreak\":1,\"bestStreak\":1,\"bestTimeSeconds\":25}," +
+            "\"INTERMEDIATE\":{\"played\":0,\"won\":0,\"currentStreak\":0,\"bestStreak\":0,\"bestTimeSeconds\":null}," +
+            "\"EXPERT\":{\"played\":0,\"won\":0,\"currentStreak\":0,\"bestStreak\":0,\"bestTimeSeconds\":null}," +
+            "\"CUSTOM\":{\"played\":0,\"won\":0,\"currentStreak\":0,\"bestStreak\":0,\"bestTimeSeconds\":null}" +
+            "}," +
+            "\"matchHistory\":[{\"id\":\"v1_m1\",\"timestampMs\":1760000000000,\"difficulty\":\"BEGINNER\"," +
+            "\"rows\":9,\"cols\":9,\"mineCount\":10,\"won\":true,\"elapsedSeconds\":25,\"hintsUsed\":0," +
+            "\"revealedSafeCells\":71,\"totalSafeCells\":71}]," +
+            "\"settings\":{\"theme\":\"CLASSIC_SLATE\",\"chordingEnabled\":true,\"questionMarkEnabled\":false," +
+            "\"soundEnabled\":true,\"vibrationEnabled\":true}," +
+            "\"customConfig\":{\"rows\":12,\"cols\":12,\"mines\":20}," +
+            "\"activeGame\":null}"
+        val crc = CRC32().apply { update(v1PayloadCompact.toByteArray(Charsets.UTF_8)) }
+            .value.toString(16).padStart(8, '0').lowercase()
+        val v1Json = "{\"format\":\"${BackupCodec.BACKUP_FORMAT}\",\"version\":1," +
+            "\"exportedAtMs\":1760000005000,\"checksum\":\"$crc\",\"payload\":$v1PayloadCompact}"
+
+        val decoded = BackupCodec.decodeFromFileJson(v1Json)
+        assertTrue("Expected v1 backup to decode cleanly, got ${decoded.exceptionOrNull()}", decoded.isSuccess)
+        val snap = decoded.getOrThrow()
+        assertEquals(2, snap.totalPlayed)
+        assertEquals(1, snap.matchHistory.size)
+        assertEquals(0, snap.matchHistory[0].continuesUsed)
+        assertTrue(snap.savedEndgames.isEmpty())
+    }
+
+    @Test
+    fun mergeSnapshotsDeduplicatesAndMergesSavedEndgames() {
+        val older = createSampleEndgameSlot("eg_shared", savedAtMs = 1000L, source = EndgameSource.AUTO_ARCHIVED, title = "旧进度")
+        val newer = older.copy(savedAtMs = 5000L, title = "新进度")
+        val onlyIncoming = createSampleEndgameSlot("eg_other", savedAtMs = 4000L, source = EndgameSource.PRE_EXPLOSION)
+        val onlyLocal = createSampleEndgameSlot("eg_local", savedAtMs = 3000L, source = EndgameSource.MANUAL_SAVE)
+
+        val local = createSampleSnapshot().copy(savedEndgames = listOf(onlyLocal, older))
+        val incoming = createSampleSnapshot().copy(savedEndgames = listOf(newer, onlyIncoming))
+
+        val merged = BackupCodec.mergeSnapshots(local, incoming)
+        assertEquals(listOf("eg_shared", "eg_other", "eg_local"), merged.savedEndgames.map { it.id })
+        assertEquals("新进度", merged.savedEndgames.first { it.id == "eg_shared" }.title)
+    }
+
+    private fun createSampleEndgameSlot(
+        id: String,
+        savedAtMs: Long,
+        source: EndgameSource,
+        title: String = "初级 · 9×9"
+    ): EndgameSlot {
+        val fresh = MinesweeperEngine.createNewBoard(BoardConfig.fromDifficulty(Difficulty.BEGINNER))
+        val (playing, _) = MinesweeperEngine.revealCell(fresh, 4, 4, Random(55))
+        val withState = playing.copy(elapsedSeconds = 19, hintsUsed = 0, continuesUsed = 1)
+        return EndgameSlot(
+            id = id,
+            title = title,
+            source = source,
+            savedAtMs = savedAtMs,
+            difficulty = withState.config.difficulty,
+            rows = withState.config.rows,
+            cols = withState.config.cols,
+            mineCount = withState.config.mineCount,
+            elapsedSeconds = withState.elapsedSeconds,
+            hintsUsed = withState.hintsUsed,
+            continuesUsed = withState.continuesUsed,
+            revealedSafeCells = withState.revealedCount,
+            totalSafeCells = withState.safeCellCount,
+            remainingMines = withState.remainingMines,
+            boardRaw = MinesweeperEngine.serialize(withState)
+        )
     }
 
     private fun createSampleSnapshot(): BackupSnapshot {

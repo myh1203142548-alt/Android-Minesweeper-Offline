@@ -18,6 +18,8 @@ import com.minesweeper.offline.model.BoardTheme
 import com.minesweeper.offline.model.CellState
 import com.minesweeper.offline.model.Difficulty
 import com.minesweeper.offline.model.DifficultyStats
+import com.minesweeper.offline.model.EndgameSlot
+import com.minesweeper.offline.model.EndgameSource
 import com.minesweeper.offline.model.GameSettings
 import com.minesweeper.offline.model.GameStatus
 import com.minesweeper.offline.model.HintAction
@@ -41,6 +43,10 @@ data class MinesweeperUiState(
     val settings: GameSettings = GameSettings(),
     val statsMap: Map<Difficulty, DifficultyStats> = emptyMap(),
     val matchHistory: List<MatchRecord> = emptyList(),
+    val savedEndgames: List<EndgameSlot> = emptyList(),
+    val activeEndgameSlotId: String? = null,
+    val isPausedForResume: Boolean = false,
+    val canContinueAfterLoss: Boolean = false,
     val autoBackupInfo: AutoBackupInfo = AutoBackupInfo(),
     val customRows: Int = 12,
     val customCols: Int = 12,
@@ -57,9 +63,11 @@ data class MinesweeperUiState(
     val showSettingsDialog: Boolean = false,
     val showRulesDialog: Boolean = false,
     val showBackupDialog: Boolean = false,
+    val showEndgameDialog: Boolean = false,
     val showRestartConfirmDialog: Boolean = false,
     val pendingRestoreSnapshot: BackupSnapshot? = null,
-    val backupFeedback: BackupFeedback? = null
+    val backupFeedback: BackupFeedback? = null,
+    val endgameFeedback: BackupFeedback? = null
 ) {
     val hasBlockingModal: Boolean
         get() = showDifficultySheet ||
@@ -67,8 +75,10 @@ data class MinesweeperUiState(
             showSettingsDialog ||
             showRulesDialog ||
             showBackupDialog ||
+            showEndgameDialog ||
             showRestartConfirmDialog ||
-            pendingRestoreSnapshot != null
+            pendingRestoreSnapshot != null ||
+            isPausedForResume
 }
 
 class MinesweeperViewModel(application: Application) : AndroidViewModel(application) {
@@ -83,11 +93,15 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
     private var timerJob: Job? = null
     private var hintClearJob: Job? = null
     private var chordClearJob: Job? = null
+    private var preExplosionBoard: BoardState? = null
+    private var lastExplodedCoord: Pair<Int, Int>? = null
 
     init {
         val settings = storage.loadSettings()
         val statsMap = storage.loadAllStats()
         val matchHistory = storage.loadMatchHistory()
+        val savedEndgames = storage.loadSavedEndgames()
+        val activeSlotId = storage.loadActiveSlotId()
         val autoBackupInfo = storage.loadAutoBackupInfo()
         val (cRows, cCols, cMines) = storage.loadCustomConfig()
         val savedBoard = storage.loadActiveGame()
@@ -101,6 +115,9 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
                 settings = settings,
                 statsMap = statsMap,
                 matchHistory = matchHistory,
+                savedEndgames = savedEndgames,
+                activeEndgameSlotId = if (savedBoard != null) activeSlotId else null,
+                isPausedForResume = savedBoard != null,
                 autoBackupInfo = autoBackupInfo,
                 customRows = cRows,
                 customCols = cCols,
@@ -139,6 +156,9 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun onCellTap(row: Int, col: Int) {
+        if (_uiState.value.isPausedForResume) {
+            resumePausedGame()
+        }
         val current = _uiState.value
         val board = current.board
         if (board.status == GameStatus.WON || board.status == GameStatus.LOST) return
@@ -159,6 +179,9 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun onCellLongPress(row: Int, col: Int) {
+        if (_uiState.value.isPausedForResume) {
+            resumePausedGame()
+        }
         val current = _uiState.value
         val board = current.board
         if (board.status == GameStatus.WON || board.status == GameStatus.LOST) return
@@ -180,38 +203,47 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun performReveal(row: Int, col: Int) {
         val current = _uiState.value
-        val (nextBoard, sound) = MinesweeperEngine.revealCell(current.board, row, col)
-        if (nextBoard === current.board && sound == null) return
-        applyBoardTransition(nextBoard, sound)
+        val beforeBoard = current.board
+        val (nextBoard, sound) = MinesweeperEngine.revealCell(beforeBoard, row, col)
+        if (nextBoard === beforeBoard && sound == null) return
+        applyBoardTransition(beforeBoard, nextBoard, sound, fallbackExploded = row to col)
     }
 
     private fun performToggleFlag(row: Int, col: Int) {
         val current = _uiState.value
+        val beforeBoard = current.board
         val (nextBoard, sound) = MinesweeperEngine.toggleFlag(
-            current.board,
+            beforeBoard,
             row,
             col,
             current.settings.questionMarkEnabled
         )
-        if (nextBoard === current.board && sound == null) return
-        applyBoardTransition(nextBoard, sound)
+        if (nextBoard === beforeBoard && sound == null) return
+        applyBoardTransition(beforeBoard, nextBoard, sound)
     }
 
     private fun performChord(row: Int, col: Int) {
         val current = _uiState.value
-        val (nextBoard, sound) = MinesweeperEngine.chordCell(current.board, row, col)
+        val beforeBoard = current.board
+        val (nextBoard, sound) = MinesweeperEngine.chordCell(beforeBoard, row, col)
         if (sound == null) {
-            val highlight = MinesweeperEngine.getUnflaggedNeighbors(current.board, row, col)
+            val highlight = MinesweeperEngine.getUnflaggedNeighbors(beforeBoard, row, col)
             if (highlight.isNotEmpty()) {
                 triggerChordHighlight(highlight)
             }
             return
         }
-        applyBoardTransition(nextBoard, sound)
+        applyBoardTransition(beforeBoard, nextBoard, sound)
     }
 
-    private fun applyBoardTransition(nextBoard: BoardState, sound: SoundEffect?) {
-        val settings = _uiState.value.settings
+    private fun applyBoardTransition(
+        beforeBoard: BoardState,
+        nextBoard: BoardState,
+        sound: SoundEffect?,
+        fallbackExploded: Pair<Int, Int>? = null
+    ) {
+        val currentState = _uiState.value
+        val settings = currentState.settings
         if (sound != null) {
             soundManager.play(sound, settings.soundEnabled, settings.vibrationEnabled)
         }
@@ -219,23 +251,51 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
         hintClearJob?.cancel()
         var newRecord = false
         var showResult = false
-        var updatedStats = _uiState.value.statsMap
-        var updatedHistory = _uiState.value.matchHistory
+        var updatedStats = currentState.statsMap
+        var updatedHistory = currentState.matchHistory
+        var updatedEndgames = currentState.savedEndgames
+        var updatedActiveSlotId = currentState.activeEndgameSlotId
+        var canContinueLoss = false
         var shouldAutoSync = false
 
-        if (nextBoard.status == GameStatus.WON || nextBoard.status == GameStatus.LOST) {
-            val won = nextBoard.status == GameStatus.WON
-            newRecord = storage.recordGameResult(
-                board = nextBoard,
-                won = won
-            )
-            updatedStats = storage.loadAllStats()
-            updatedHistory = storage.loadMatchHistory()
-            storage.clearActiveGame()
-            showResult = true
-            shouldAutoSync = true
-        } else if (nextBoard.status == GameStatus.PLAYING) {
-            storage.saveActiveGame(nextBoard)
+        when (nextBoard.status) {
+            GameStatus.WON -> {
+                preExplosionBoard = null
+                lastExplodedCoord = null
+                newRecord = storage.recordGameResult(board = nextBoard, won = true)
+                updatedStats = storage.loadAllStats()
+                updatedHistory = storage.loadMatchHistory()
+                if (updatedActiveSlotId != null) {
+                    updatedEndgames = storage.deleteEndgameSlot(updatedActiveSlotId)
+                    updatedActiveSlotId = null
+                }
+                storage.saveActiveSlotId(null)
+                storage.clearActiveGame()
+                showResult = true
+                shouldAutoSync = true
+            }
+            GameStatus.LOST -> {
+                if (beforeBoard.status == GameStatus.PLAYING && beforeBoard.minesPlaced) {
+                    preExplosionBoard = beforeBoard
+                    lastExplodedCoord = nextBoard.cells.firstOrNull { it.isExploded }
+                        ?.let { it.row to it.col }
+                        ?: fallbackExploded
+                    canContinueLoss = true
+                } else {
+                    preExplosionBoard = null
+                    lastExplodedCoord = null
+                }
+                newRecord = storage.recordGameResult(board = nextBoard, won = false)
+                updatedStats = storage.loadAllStats()
+                updatedHistory = storage.loadMatchHistory()
+                storage.clearActiveGame()
+                showResult = true
+                shouldAutoSync = true
+            }
+            GameStatus.PLAYING -> {
+                storage.saveActiveGame(nextBoard)
+            }
+            GameStatus.READY -> Unit
         }
 
         _uiState.update { state ->
@@ -245,6 +305,10 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
                 chordHighlightCells = emptySet(),
                 statsMap = updatedStats,
                 matchHistory = updatedHistory,
+                savedEndgames = updatedEndgames,
+                activeEndgameSlotId = updatedActiveSlotId,
+                canContinueAfterLoss = canContinueLoss,
+                isPausedForResume = false,
                 isNewRecord = newRecord,
                 showResultCard = showResult,
                 isFaceSurprised = false
@@ -254,6 +318,52 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
         if (shouldAutoSync) {
             triggerAutoSyncIfEnabled()
         }
+    }
+
+    private fun archiveCurrentBoardIfNeeded(excludeSlotId: String? = null): List<EndgameSlot> {
+        val current = _uiState.value
+        val board = current.board
+        val existingId = current.activeEndgameSlotId
+        val shouldUpdateExisting = existingId != null && existingId != excludeSlotId
+
+        val updatedList = when {
+            board.status == GameStatus.PLAYING && board.minesPlaced && board.revealedCount > 0 -> {
+                if (existingId != null && existingId == excludeSlotId) {
+                    current.savedEndgames
+                } else {
+                    val existingSlot = if (shouldUpdateExisting) {
+                        current.savedEndgames.firstOrNull { it.id == existingId }
+                    } else {
+                        null
+                    }
+                    val slot = storage.createEndgameSlot(
+                        board = board,
+                        source = existingSlot?.source ?: EndgameSource.AUTO_ARCHIVED,
+                        existingId = if (shouldUpdateExisting) existingId else null,
+                        customTitle = existingSlot?.title
+                    )
+                    if (slot != null) storage.saveEndgameSlot(slot) else current.savedEndgames
+                }
+            }
+            board.status == GameStatus.LOST -> {
+                val rescued = preExplosionBoard
+                if (rescued != null && rescued.revealedCount >= 5) {
+                    val slot = storage.createEndgameSlot(
+                        board = rescued,
+                        source = EndgameSource.PRE_EXPLOSION,
+                        existingId = if (shouldUpdateExisting) existingId else null
+                    )
+                    if (slot != null) storage.saveEndgameSlot(slot) else current.savedEndgames
+                } else {
+                    current.savedEndgames
+                }
+            }
+            else -> current.savedEndgames
+        }
+
+        preExplosionBoard = null
+        lastExplodedCoord = null
+        return updatedList
     }
 
     private fun triggerChordHighlight(cells: Set<Pair<Int, Int>>) {
@@ -296,12 +406,18 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
     fun restartCurrentGame() {
         hintClearJob?.cancel()
         chordClearJob?.cancel()
+        val updatedEndgames = archiveCurrentBoardIfNeeded()
+        storage.saveActiveSlotId(null)
         storage.clearActiveGame()
         val config = _uiState.value.board.config
         val freshBoard = MinesweeperEngine.createNewBoard(config)
         _uiState.update { state ->
             state.copy(
                 board = freshBoard,
+                savedEndgames = updatedEndgames,
+                activeEndgameSlotId = null,
+                isPausedForResume = false,
+                canContinueAfterLoss = false,
                 activeHint = null,
                 chordHighlightCells = emptySet(),
                 isNewRecord = false,
@@ -344,11 +460,17 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
     private fun startNewConfig(config: BoardConfig) {
         hintClearJob?.cancel()
         chordClearJob?.cancel()
+        val updatedEndgames = archiveCurrentBoardIfNeeded()
+        storage.saveActiveSlotId(null)
         storage.clearActiveGame()
         val freshBoard = MinesweeperEngine.createNewBoard(config)
         _uiState.update { state ->
             state.copy(
                 board = freshBoard,
+                savedEndgames = updatedEndgames,
+                activeEndgameSlotId = null,
+                isPausedForResume = false,
+                canContinueAfterLoss = false,
                 activeHint = null,
                 chordHighlightCells = emptySet(),
                 isNewRecord = false,
@@ -360,7 +482,227 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Endgame Save, Resume, Pre-explosion Rescue & Transfer Code (MSEG1:)
+    // -------------------------------------------------------------------------
+
+    fun resumePausedGame() {
+        _uiState.update { it.copy(isPausedForResume = false) }
+    }
+
+    fun continueFromExplosion() {
+        val rescued = preExplosionBoard ?: return
+        val exploded = lastExplodedCoord
+        val resumedBoard = rescued.copy(
+            continuesUsed = rescued.continuesUsed + 1,
+            status = GameStatus.PLAYING,
+            newlyRevealedIndices = emptySet()
+        )
+        preExplosionBoard = null
+        lastExplodedCoord = null
+        storage.saveActiveGame(resumedBoard)
+
+        val settings = _uiState.value.settings
+        soundManager.play(SoundEffect.HINT, settings.soundEnabled, settings.vibrationEnabled)
+
+        val warnHint = exploded?.let { (r, c) ->
+            HintAction(
+                row = r,
+                col = c,
+                shouldFlag = true,
+                reason = "已撤回上次踩雷，此格为地雷，可先插旗绕过"
+            )
+        }
+
+        hintClearJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                board = resumedBoard,
+                canContinueAfterLoss = false,
+                showResultCard = false,
+                isPausedForResume = false,
+                isNewRecord = false,
+                activeHint = warnHint,
+                hintEventId = if (warnHint != null) state.hintEventId + 1L else state.hintEventId
+            )
+        }
+
+        if (warnHint != null) {
+            hintClearJob = viewModelScope.launch {
+                delay(2800L)
+                _uiState.update { it.copy(activeHint = null) }
+            }
+        }
+    }
+
+    fun saveCurrentGameAsManualEndgame() {
+        val board = _uiState.value.board
+        val slot = storage.createEndgameSlot(
+            board = board,
+            source = EndgameSource.MANUAL_SAVE,
+            existingId = null
+        )
+        if (slot == null) {
+            showEndgameFeedback("请先开局翻开至少一个格子后再保存残局", isError = true)
+            return
+        }
+        val updated = storage.saveEndgameSlot(slot)
+        _uiState.update {
+            it.copy(
+                savedEndgames = updated,
+                endgameFeedback = BackupFeedback(
+                    message = "已保存残局快照「${slot.title}」(${slot.progressPercent}%)",
+                    isError = false
+                )
+            )
+        }
+    }
+
+    fun resumeEndgameSlot(slotId: String) {
+        val targetSlot = _uiState.value.savedEndgames.firstOrNull { it.id == slotId } ?: return
+        val restoredBoard = MinesweeperEngine.deserialize(targetSlot.boardRaw)
+        if (restoredBoard == null || restoredBoard.status != GameStatus.PLAYING || !restoredBoard.minesPlaced) {
+            val cleaned = storage.deleteEndgameSlot(slotId)
+            _uiState.update {
+                it.copy(
+                    savedEndgames = cleaned,
+                    endgameFeedback = BackupFeedback("该残局数据已损坏，已自动移除", isError = true)
+                )
+            }
+            return
+        }
+
+        hintClearJob?.cancel()
+        chordClearJob?.cancel()
+        val updatedEndgames = archiveCurrentBoardIfNeeded(excludeSlotId = targetSlot.id)
+        storage.saveActiveSlotId(targetSlot.id)
+        storage.saveActiveGame(restoredBoard)
+
+        _uiState.update { state ->
+            state.copy(
+                board = restoredBoard,
+                savedEndgames = updatedEndgames,
+                activeEndgameSlotId = targetSlot.id,
+                isPausedForResume = false,
+                canContinueAfterLoss = false,
+                showEndgameDialog = false,
+                showDifficultySheet = false,
+                showResultCard = false,
+                isNewRecord = false,
+                activeHint = null,
+                chordHighlightCells = emptySet(),
+                resetViewEventId = state.resetViewEventId + 1L
+            )
+        }
+    }
+
+    fun resumeLatestEndgameForDifficulty(difficulty: Difficulty) {
+        val slot = _uiState.value.savedEndgames.firstOrNull { it.difficulty == difficulty } ?: return
+        resumeEndgameSlot(slot.id)
+    }
+
+    fun deleteEndgameSlot(slotId: String) {
+        val updated = storage.deleteEndgameSlot(slotId)
+        _uiState.update { state ->
+            state.copy(
+                savedEndgames = updated,
+                activeEndgameSlotId = if (state.activeEndgameSlotId == slotId) null else state.activeEndgameSlotId,
+                endgameFeedback = BackupFeedback("已删除该残局存档", isError = false)
+            )
+        }
+    }
+
+    fun buildEndgameTransferCode(slot: EndgameSlot): String {
+        return BackupCodec.encodeEndgameCode(slot)
+    }
+
+    fun importEndgameFromCode(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            showEndgameFeedback("请输入残局码", isError = true)
+            return
+        }
+
+        val slotResult: Result<EndgameSlot> = when {
+            trimmed.filterNot { it.isWhitespace() }.startsWith(BackupCodec.ENDGAME_CODE_PREFIX) -> {
+                BackupCodec.decodeEndgameCode(trimmed)
+            }
+            trimmed.filterNot { it.isWhitespace() }.startsWith(BackupCodec.TRANSFER_CODE_PREFIX) -> {
+                BackupCodec.decodeFromTransferCode(trimmed).mapCatching { snapshot ->
+                    val activeRaw = snapshot.activeGameRaw
+                    val activeBoard = activeRaw?.let { MinesweeperEngine.deserialize(it) }
+                    if (activeBoard != null && activeBoard.status == GameStatus.PLAYING && activeBoard.minesPlaced) {
+                        storage.createEndgameSlot(
+                            board = activeBoard,
+                            source = EndgameSource.IMPORTED,
+                            customTitle = "${activeBoard.config.difficulty.label} · 备份残局"
+                        ) ?: throw IllegalArgumentException("备份中的残局尚未开局")
+                    } else {
+                        snapshot.savedEndgames.firstOrNull()
+                            ?: throw IllegalArgumentException("该全量备份口令中不包含进行中残局，请到「数据备份」中恢复战绩")
+                    }
+                }
+            }
+            else -> Result.failure(
+                IllegalArgumentException("未识别的残局码，请粘贴 ${BackupCodec.ENDGAME_CODE_PREFIX}... 开头的单局残局码")
+            )
+        }
+
+        slotResult.onSuccess { decoded ->
+            val board = MinesweeperEngine.deserialize(decoded.boardRaw)
+            if (board == null || board.status != GameStatus.PLAYING || !board.minesPlaced) {
+                showEndgameFeedback("残局棋盘数据无效", isError = true)
+                return@onSuccess
+            }
+            val importedSlot = decoded.copy(
+                id = "${EndgameSource.IMPORTED.name}_${System.currentTimeMillis()}_${(System.nanoTime() and 0xFFFFL).toString(16)}",
+                source = EndgameSource.IMPORTED,
+                savedAtMs = System.currentTimeMillis()
+            )
+            val archived = archiveCurrentBoardIfNeeded()
+            val updated = storage.saveEndgameSlot(importedSlot)
+            storage.saveActiveSlotId(importedSlot.id)
+            storage.saveActiveGame(board)
+
+            hintClearJob?.cancel()
+            chordClearJob?.cancel()
+            _uiState.update { state ->
+                state.copy(
+                    board = board,
+                    savedEndgames = if (updated.size >= archived.size) updated else storage.loadSavedEndgames(),
+                    activeEndgameSlotId = importedSlot.id,
+                    isPausedForResume = false,
+                    canContinueAfterLoss = false,
+                    showEndgameDialog = false,
+                    showResultCard = false,
+                    isNewRecord = false,
+                    activeHint = null,
+                    chordHighlightCells = emptySet(),
+                    resetViewEventId = state.resetViewEventId + 1L
+                )
+            }
+        }.onFailure { err ->
+            showEndgameFeedback(err.message ?: "残局码解析失败", isError = true)
+        }
+    }
+
+    fun setShowEndgameDialog(show: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                showEndgameDialog = show,
+                endgameFeedback = if (show) null else null
+            )
+        }
+    }
+
+    fun showEndgameFeedback(message: String, isError: Boolean = false) {
+        _uiState.update { it.copy(endgameFeedback = BackupFeedback(message = message, isError = isError)) }
+    }
+
     fun requestHint() {
+        if (_uiState.value.isPausedForResume) {
+            resumePausedGame()
+        }
         val current = _uiState.value
         val board = current.board
         if (board.status == GameStatus.WON || board.status == GameStatus.LOST) return
@@ -607,23 +949,33 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
 
         val nextBoard: BoardState
         val shouldResetView: Boolean
+        val pauseForResume: Boolean
         val restoredBoard = effective.activeGameRaw?.let { MinesweeperEngine.deserialize(it) }
         if (restoredBoard != null && (mode == RestoreMode.REPLACE || effective.activeGameRaw != currentSerialized)) {
             nextBoard = restoredBoard
             shouldResetView = true
+            pauseForResume = true
         } else if (mode == RestoreMode.REPLACE && restoredBoard == null) {
             nextBoard = MinesweeperEngine.createNewBoard(currentBoard.config)
             shouldResetView = true
+            pauseForResume = false
         } else {
             nextBoard = currentBoard
             shouldResetView = false
+            pauseForResume = _uiState.value.isPausedForResume
         }
+
+        preExplosionBoard = null
+        lastExplodedCoord = null
 
         _uiState.update { state ->
             state.copy(
                 board = nextBoard,
                 statsMap = storage.loadAllStats(),
                 matchHistory = storage.loadMatchHistory(),
+                savedEndgames = storage.loadSavedEndgames(),
+                isPausedForResume = pauseForResume,
+                canContinueAfterLoss = false,
                 settings = effective.settings,
                 customRows = effective.customRows,
                 customCols = effective.customCols,
@@ -637,9 +989,9 @@ class MinesweeperViewModel(application: Application) : AndroidViewModel(applicat
                 resetViewEventId = if (shouldResetView) state.resetViewEventId + 1L else state.resetViewEventId,
                 backupFeedback = BackupFeedback(
                     message = if (mode == RestoreMode.MERGE) {
-                        "已合并恢复对战数据（共 ${effective.totalPlayed} 局，历史 ${effective.matchHistory.size} 场）"
+                        "已合并恢复数据（共 ${effective.totalPlayed} 局，残局 ${effective.savedEndgames.size} 个）"
                     } else {
-                        "已覆盖恢复备份数据（共 ${effective.totalPlayed} 局，历史 ${effective.matchHistory.size} 场）"
+                        "已覆盖恢复数据（共 ${effective.totalPlayed} 局，残局 ${effective.savedEndgames.size} 个）"
                     },
                     isError = false
                 )

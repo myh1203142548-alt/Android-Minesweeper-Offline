@@ -68,6 +68,7 @@ import java.util.Locale
 fun BackupDialog(
     statsMap: Map<Difficulty, DifficultyStats>,
     historyCount: Int,
+    savedEndgameCount: Int,
     hasActiveGame: Boolean,
     autoBackupInfo: AutoBackupInfo,
     feedback: BackupFeedback?,
@@ -105,6 +106,12 @@ fun BackupDialog(
                     .border(1.dp, palette.divider, RoundedCornerShape(12.dp))
                     .padding(12.dp)
             ) {
+                val endgameLabel = when {
+                    hasActiveGame && savedEndgameCount > 0 -> "进行中+$savedEndgameCount"
+                    hasActiveGame -> "进行中"
+                    savedEndgameCount > 0 -> "${savedEndgameCount}个"
+                    else -> "无"
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -112,7 +119,7 @@ fun BackupDialog(
                     BackupMetric("累计局数", totalPlayed.toString(), palette)
                     BackupMetric("总胜场", totalWon.toString(), palette)
                     BackupMetric("历史记录", "${historyCount}场", palette)
-                    BackupMetric("残局存档", if (hasActiveGame) "有" else "无", palette)
+                    BackupMetric("残局存档", endgameLabel, palette)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -452,6 +459,12 @@ fun RestoreConfirmDialog(
                     color = palette.textSecondary,
                     fontSize = 12.sp
                 )
+                val previewEndgameLabel = when {
+                    snapshot.hasActiveGame && snapshot.savedEndgameCount > 0 -> "当前+${snapshot.savedEndgameCount}"
+                    snapshot.hasActiveGame -> "含残局"
+                    snapshot.savedEndgameCount > 0 -> "${snapshot.savedEndgameCount}个"
+                    else -> "无"
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -459,7 +472,7 @@ fun RestoreConfirmDialog(
                     BackupMetric("总对局", snapshot.totalPlayed.toString(), palette)
                     BackupMetric("总胜场", snapshot.totalWon.toString(), palette)
                     BackupMetric("历史记录", "${snapshot.matchHistory.size}场", palette)
-                    BackupMetric("残局存档", if (snapshot.hasActiveGame) "含残局" else "无", palette)
+                    BackupMetric("残局存档", previewEndgameLabel, palette)
                 }
                 val bestSummary = listOf(Difficulty.BEGINNER, Difficulty.INTERMEDIATE, Difficulty.EXPERT)
                     .mapNotNull { diff ->

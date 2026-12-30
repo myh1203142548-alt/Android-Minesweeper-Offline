@@ -24,6 +24,9 @@ data class BoardConfig(
     val displaySummary: String
         get() = "${cols}×${rows} · ${mineCount}雷"
 
+    val compactSizeSummary: String
+        get() = "${cols}×${rows}"
+
     companion object {
         fun fromDifficulty(difficulty: Difficulty): BoardConfig = BoardConfig(
             difficulty = difficulty,
@@ -85,6 +88,7 @@ data class BoardState(
     val status: GameStatus,
     val elapsedSeconds: Int = 0,
     val hintsUsed: Int = 0,
+    val continuesUsed: Int = 0,
     val minesPlaced: Boolean = false,
     val newlyRevealedIndices: Set<Int> = emptySet()
 ) {
@@ -153,11 +157,43 @@ data class MatchRecord(
     val elapsedSeconds: Int,
     val hintsUsed: Int,
     val revealedSafeCells: Int,
-    val totalSafeCells: Int
+    val totalSafeCells: Int,
+    val continuesUsed: Int = 0
 )
 
+enum class EndgameSource(val label: String) {
+    AUTO_ARCHIVED("自动保留"),
+    MANUAL_SAVE("手动存档"),
+    PRE_EXPLOSION("踩雷抢救"),
+    IMPORTED("残局码导入")
+}
+
+data class EndgameSlot(
+    val id: String,
+    val title: String,
+    val source: EndgameSource,
+    val savedAtMs: Long,
+    val difficulty: Difficulty,
+    val rows: Int,
+    val cols: Int,
+    val mineCount: Int,
+    val elapsedSeconds: Int,
+    val hintsUsed: Int,
+    val continuesUsed: Int,
+    val revealedSafeCells: Int,
+    val totalSafeCells: Int,
+    val remainingMines: Int,
+    val boardRaw: String
+) {
+    val progressPercent: Int
+        get() = if (totalSafeCells <= 0) 0 else ((revealedSafeCells * 100f) / totalSafeCells).toInt().coerceIn(0, 100)
+
+    val boardSummary: String
+        get() = "${cols}×${rows} · ${mineCount}雷"
+}
+
 data class BackupSnapshot(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val exportedAtMs: Long,
     val stats: Map<Difficulty, DifficultyStats>,
     val matchHistory: List<MatchRecord>,
@@ -165,7 +201,8 @@ data class BackupSnapshot(
     val customRows: Int,
     val customCols: Int,
     val customMines: Int,
-    val activeGameRaw: String? = null
+    val activeGameRaw: String? = null,
+    val savedEndgames: List<EndgameSlot> = emptyList()
 ) {
     val totalPlayed: Int
         get() = stats.values.sumOf { it.played }
@@ -175,6 +212,9 @@ data class BackupSnapshot(
 
     val hasActiveGame: Boolean
         get() = !activeGameRaw.isNullOrBlank()
+
+    val savedEndgameCount: Int
+        get() = savedEndgames.size
 }
 
 enum class RestoreMode {

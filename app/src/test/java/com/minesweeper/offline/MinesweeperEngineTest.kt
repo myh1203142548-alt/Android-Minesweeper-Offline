@@ -236,6 +236,39 @@ class MinesweeperEngineTest {
         assertNull(MinesweeperEngine.deserialize("MS1|BEGINNER|9|9|10|PLAYING|0|0|1\ncorrupt"))
     }
 
+    @Test
+    fun serializationPreservesContinuesUsedAndRemainsBackwardCompatible() {
+        val board = buildBoard(
+            rows = 4,
+            cols = 4,
+            mineCoords = setOf(0 to 0, 3 to 3),
+            revealedCoords = setOf(1 to 1)
+        ).copy(elapsedSeconds = 25, hintsUsed = 1, continuesUsed = 2)
+
+        val serializedV2 = MinesweeperEngine.serialize(board)
+        val headerParts = serializedV2.substringBefore('\n').split('|')
+        assertEquals(10, headerParts.size)
+        assertEquals("2", headerParts[9])
+
+        val restored = MinesweeperEngine.deserialize(serializedV2)
+        assertNotNull(restored)
+        assertEquals(2, restored!!.continuesUsed)
+        assertEquals(25, restored.elapsedSeconds)
+        assertEquals(1, restored.hintsUsed)
+
+        // Legacy 9-field MS1 string without continuesUsed must still decode with continuesUsed == 0
+        val legacyRaw = MinesweeperEngine.serialize(board.copy(continuesUsed = 0))
+        val legacyHeader = legacyRaw.substringBefore('\n').split('|')
+        assertEquals(9, legacyHeader.size)
+        val legacyRestored = MinesweeperEngine.deserialize(legacyRaw)
+        assertNotNull(legacyRestored)
+        assertEquals(0, legacyRestored!!.continuesUsed)
+
+        // Negative continuesUsed must be rejected
+        val invalidRaw = serializedV2.replace("|2\n", "|-1\n")
+        assertNull(MinesweeperEngine.deserialize(invalidRaw))
+    }
+
     private fun buildBoard(
         rows: Int,
         cols: Int,

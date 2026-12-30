@@ -24,16 +24,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.BarChart
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,11 +62,13 @@ import com.minesweeper.offline.model.BoardConfig
 import com.minesweeper.offline.ui.components.BackupDialog
 import com.minesweeper.offline.ui.components.BottomControlBar
 import com.minesweeper.offline.ui.components.DifficultyDialog
+import com.minesweeper.offline.ui.components.EndgameDialog
 import com.minesweeper.offline.ui.components.GameResultCard
 import com.minesweeper.offline.ui.components.MinesweeperCanvas
 import com.minesweeper.offline.ui.components.MinesweeperViewportController
 import com.minesweeper.offline.ui.components.RestartConfirmDialog
 import com.minesweeper.offline.ui.components.RestoreConfirmDialog
+import com.minesweeper.offline.ui.components.ResumePausedCard
 import com.minesweeper.offline.ui.components.RulesDialog
 import com.minesweeper.offline.ui.components.SettingsDialog
 import com.minesweeper.offline.ui.components.StatsDialog
@@ -137,8 +142,10 @@ fun MinesweeperScreen(
         ) {
             TopHeaderBar(
                 config = uiState.board.config,
+                savedEndgameCount = uiState.savedEndgames.size,
                 palette = palette,
                 onDifficultyClick = { viewModel.setShowDifficultySheet(true) },
+                onEndgameClick = { viewModel.setShowEndgameDialog(true) },
                 onBackupClick = { viewModel.setShowBackupDialog(true) },
                 onStatsClick = { viewModel.setShowStatsDialog(true) },
                 onRulesClick = { viewModel.setShowRulesDialog(true) },
@@ -181,6 +188,25 @@ fun MinesweeperScreen(
                 )
 
                 androidx.compose.animation.AnimatedVisibility(
+                    visible = uiState.isPausedForResume && !uiState.showResultCard,
+                    enter = fadeIn() + scaleIn(initialScale = 0.94f),
+                    exit = fadeOut() + scaleOut(targetScale = 0.94f),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    ResumePausedCard(
+                        board = uiState.board,
+                        savedEndgameCount = uiState.savedEndgames.size,
+                        palette = palette,
+                        onResume = viewModel::resumePausedGame,
+                        onNewGame = viewModel::restartCurrentGame,
+                        onOpenEndgames = {
+                            viewModel.resumePausedGame()
+                            viewModel.setShowEndgameDialog(true)
+                        }
+                    )
+                }
+
+                androidx.compose.animation.AnimatedVisibility(
                     visible = uiState.showResultCard,
                     enter = fadeIn() + scaleIn(initialScale = 0.94f),
                     exit = fadeOut() + scaleOut(targetScale = 0.94f),
@@ -189,7 +215,9 @@ fun MinesweeperScreen(
                     GameResultCard(
                         board = uiState.board,
                         isNewRecord = uiState.isNewRecord,
+                        canContinueAfterLoss = uiState.canContinueAfterLoss,
                         palette = palette,
+                        onContinueAfterLoss = viewModel::continueFromExplosion,
                         onInspectBoard = viewModel::dismissResultCard,
                         onPlayAgain = viewModel::restartCurrentGame
                     )
@@ -218,13 +246,52 @@ fun MinesweeperScreen(
         DifficultyDialog(
             currentConfig = uiState.board.config,
             statsMap = uiState.statsMap,
+            savedEndgames = uiState.savedEndgames,
             initialCustomRows = uiState.customRows,
             initialCustomCols = uiState.customCols,
             initialCustomMines = uiState.customMines,
             palette = palette,
             onSelectPreset = viewModel::selectDifficulty,
+            onResumeDifficultyEndgame = viewModel::resumeLatestEndgameForDifficulty,
+            onOpenEndgames = {
+                viewModel.setShowDifficultySheet(false)
+                viewModel.setShowEndgameDialog(true)
+            },
             onStartCustom = viewModel::startCustomGame,
             onDismiss = { viewModel.setShowDifficultySheet(false) }
+        )
+    }
+
+    if (uiState.showEndgameDialog) {
+        EndgameDialog(
+            currentBoard = uiState.board,
+            savedEndgames = uiState.savedEndgames,
+            activeSlotId = uiState.activeEndgameSlotId,
+            feedback = uiState.endgameFeedback,
+            palette = palette,
+            onSaveCurrentEndgame = viewModel::saveCurrentGameAsManualEndgame,
+            onResumeSlot = viewModel::resumeEndgameSlot,
+            onCopySlotCode = { slot ->
+                val code = viewModel.buildEndgameTransferCode(slot)
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("扫雷残局码", code))
+                viewModel.showEndgameFeedback("已复制残局码（共 ${code.length} 字符），可用于跨机或分享继续")
+            },
+            onDeleteSlot = viewModel::deleteEndgameSlot,
+            onReadClipboard = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = clipboard?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0).coerceToText(context)?.toString()
+                } else {
+                    null
+                }
+            },
+            onImportCode = viewModel::importEndgameFromCode,
+            onEmptyClipboardFeedback = {
+                viewModel.showEndgameFeedback("剪贴板为空，请先复制单局残局码", isError = true)
+            },
+            onDismiss = { viewModel.setShowEndgameDialog(false) }
         )
     }
 
@@ -264,6 +331,7 @@ fun MinesweeperScreen(
         BackupDialog(
             statsMap = uiState.statsMap,
             historyCount = uiState.matchHistory.size,
+            savedEndgameCount = uiState.savedEndgames.size,
             hasActiveGame = uiState.board.status == com.minesweeper.offline.model.GameStatus.PLAYING &&
                 uiState.board.minesPlaced,
             autoBackupInfo = uiState.autoBackupInfo,
@@ -344,8 +412,10 @@ fun MinesweeperScreen(
 @Composable
 private fun TopHeaderBar(
     config: BoardConfig,
+    savedEndgameCount: Int,
     palette: MinesweeperPalette,
     onDifficultyClick: () -> Unit,
+    onEndgameClick: () -> Unit,
     onBackupClick: () -> Unit,
     onStatsClick: () -> Unit,
     onRulesClick: () -> Unit,
@@ -363,7 +433,7 @@ private fun TopHeaderBar(
             Text(
                 text = "扫雷",
                 color = palette.textPrimary,
-                fontSize = 20.sp,
+                fontSize = 19.sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1
             )
@@ -374,11 +444,11 @@ private fun TopHeaderBar(
                     .background(palette.surfaceCard)
                     .border(1.dp, palette.divider, RoundedCornerShape(99.dp))
                     .clickable(onClick = onDifficultyClick)
-                    .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                    .padding(start = 9.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${config.difficulty.label} · ${config.displaySummary}",
+                    text = "${config.difficulty.label} · ${config.compactSizeSummary}",
                     color = palette.textPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -390,12 +460,38 @@ private fun TopHeaderBar(
                     imageVector = Icons.Rounded.ArrowDropDown,
                     contentDescription = "切换难度",
                     tint = palette.textSecondary,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(contentAlignment = Alignment.Center) {
+                TopBarActionIcon(
+                    icon = Icons.Rounded.Bookmarks,
+                    contentDescription = "残局继续",
+                    palette = palette,
+                    onClick = onEndgameClick
+                )
+                if (savedEndgameCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = (-1).dp, y = 1.dp)
+                            .size(15.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (savedEndgameCount > 9) "9+" else savedEndgameCount.toString(),
+                            color = palette.onAccent,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
             TopBarActionIcon(
                 icon = Icons.Rounded.Backup,
                 contentDescription = "数据备份",
@@ -433,13 +529,13 @@ private fun TopBarActionIcon(
 ) {
     IconButton(
         onClick = onClick,
-        modifier = Modifier.size(34.dp)
+        modifier = Modifier.size(32.dp)
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = palette.textPrimary,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier.size(19.dp)
         )
     }
 }

@@ -346,7 +346,7 @@ object MinesweeperEngine {
     }
 
     fun serialize(board: BoardState): String {
-        val header = listOf(
+        val headerFields = mutableListOf(
             "MS1",
             board.config.difficulty.name,
             board.config.rows,
@@ -356,7 +356,11 @@ object MinesweeperEngine {
             board.elapsedSeconds,
             board.hintsUsed,
             if (board.minesPlaced) 1 else 0
-        ).joinToString("|")
+        )
+        if (board.continuesUsed > 0) {
+            headerFields.add(board.continuesUsed)
+        }
+        val header = headerFields.joinToString("|")
 
         val body = StringBuilder(board.cells.size * 2)
         for (cell in board.cells) {
@@ -378,7 +382,7 @@ object MinesweeperEngine {
         val parts = raw.split('\n')
         if (parts.size != 2) return null
         val header = parts[0].split('|')
-        if (header.size != 9 || header[0] != "MS1") return null
+        if ((header.size != 9 && header.size != 10) || header[0] != "MS1") return null
 
         val difficulty = runCatching { Difficulty.valueOf(header[1]) }.getOrNull() ?: return null
         val rows = header[2].toIntOrNull() ?: return null
@@ -391,6 +395,11 @@ object MinesweeperEngine {
             "1" -> true
             "0" -> false
             else -> return null
+        }
+        val continuesUsed = if (header.size == 10) {
+            header[9].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        } else {
+            0
         }
 
         if (rows !in 4..40 || cols !in 4..30) return null
@@ -448,6 +457,7 @@ object MinesweeperEngine {
             status = status,
             elapsedSeconds = elapsed,
             hintsUsed = hintsUsed,
+            continuesUsed = continuesUsed,
             minesPlaced = minesPlaced,
             newlyRevealedIndices = emptySet()
         )

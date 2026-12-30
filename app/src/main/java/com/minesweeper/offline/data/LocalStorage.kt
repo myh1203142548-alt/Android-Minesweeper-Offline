@@ -9,6 +9,8 @@ import com.minesweeper.offline.model.BoardState
 import com.minesweeper.offline.model.BoardTheme
 import com.minesweeper.offline.model.Difficulty
 import com.minesweeper.offline.model.DifficultyStats
+import com.minesweeper.offline.model.EndgameSlot
+import com.minesweeper.offline.model.EndgameSource
 import com.minesweeper.offline.model.GameSettings
 import com.minesweeper.offline.model.GameStatus
 import com.minesweeper.offline.model.MatchRecord
@@ -107,7 +109,7 @@ class LocalStorage(context: Context) {
 
         var isNewRecord = false
         var newBestTime = current.bestTimeSeconds
-        if (difficulty in TRACKED_DIFFICULTIES && won && board.hintsUsed == 0) {
+        if (difficulty in TRACKED_DIFFICULTIES && won && board.hintsUsed == 0 && board.continuesUsed == 0) {
             val clampedTime = board.elapsedSeconds.coerceAtLeast(1)
             if (newBestTime == null || clampedTime < newBestTime) {
                 newBestTime = clampedTime
@@ -126,7 +128,8 @@ class LocalStorage(context: Context) {
             elapsedSeconds = board.elapsedSeconds.coerceAtLeast(0),
             hintsUsed = board.hintsUsed.coerceAtLeast(0),
             revealedSafeCells = board.revealedCount,
-            totalSafeCells = board.safeCellCount
+            totalSafeCells = board.safeCellCount,
+            continuesUsed = board.continuesUsed.coerceAtLeast(0)
         )
         val updatedHistory = (listOf(record) + loadMatchHistory())
             .distinctBy { it.id }
@@ -176,6 +179,89 @@ class LocalStorage(context: Context) {
 
     fun clearActiveGame() {
         prefs.edit().remove(KEY_SAVED_GAME).apply()
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-slot Saved Endgames
+    // -------------------------------------------------------------------------
+
+    fun loadSavedEndgames(): List<EndgameSlot> {
+        return BackupCodec.decodeEndgameSlotsJson(prefs.getString(KEY_SAVED_ENDGAMES, null))
+    }
+
+    fun saveEndgameSlot(slot: EndgameSlot): List<EndgameSlot> {
+        val updated = (listOf(slot) + loadSavedEndgames().filterNot { it.id == slot.id })
+            .sortedByDescending { it.savedAtMs }
+            .take(BackupCodec.MAX_ENDGAME_SLOTS)
+        prefs.edit()
+            .putString(KEY_SAVED_ENDGAMES, BackupCodec.encodeEndgameSlotsJson(updated))
+            .apply()
+        return updated
+    }
+
+    fun deleteEndgameSlot(slotId: String): List<EndgameSlot> {
+        val updated = loadSavedEndgames().filterNot { it.id == slotId }
+        val editor = prefs.edit()
+            .putString(KEY_SAVED_ENDGAMES, BackupCodec.encodeEndgameSlotsJson(updated))
+        if (loadActiveSlotId() == slotId) {
+            editor.remove(KEY_ACTIVE_SLOT_ID)
+        }
+        editor.apply()
+        return updated
+    }
+
+    fun clearAllEndgames() {
+        prefs.edit()
+            .remove(KEY_SAVED_ENDGAMES)
+            .remove(KEY_ACTIVE_SLOT_ID)
+            .apply()
+    }
+
+    fun saveActiveSlotId(slotId: String?) {
+        val editor = prefs.edit()
+        if (slotId.isNullOrBlank()) {
+            editor.remove(KEY_ACTIVE_SLOT_ID)
+        } else {
+            editor.putString(KEY_ACTIVE_SLOT_ID, slotId)
+        }
+        editor.apply()
+    }
+
+    fun loadActiveSlotId(): String? {
+        return prefs.getString(KEY_ACTIVE_SLOT_ID, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun createEndgameSlot(
+        board: BoardState,
+        source: EndgameSource,
+        existingId: String? = null,
+        customTitle: String? = null,
+        savedAtMs: Long = System.currentTimeMillis()
+    ): EndgameSlot? {
+        if (board.status != GameStatus.PLAYING || !board.minesPlaced || board.revealedCount <= 0) {
+            return null
+        }
+        val id = existingId?.takeIf { it.isNotBlank() }
+            ?: "${source.name}_${savedAtMs}_${(System.nanoTime() and 0xFFFFL).toString(16)}"
+        val title = customTitle?.takeIf { it.isNotBlank() }
+            ?: "${board.config.difficulty.label} · ${board.config.cols}×${board.config.rows}"
+        return EndgameSlot(
+            id = id,
+            title = title,
+            source = source,
+            savedAtMs = savedAtMs,
+            difficulty = board.config.difficulty,
+            rows = board.config.rows,
+            cols = board.config.cols,
+            mineCount = board.config.mineCount,
+            elapsedSeconds = board.elapsedSeconds.coerceAtLeast(0),
+            hintsUsed = board.hintsUsed.coerceAtLeast(0),
+            continuesUsed = board.continuesUsed.coerceAtLeast(0),
+            revealedSafeCells = board.revealedCount,
+            totalSafeCells = board.safeCellCount,
+            remainingMines = board.remainingMines,
+            boardRaw = MinesweeperEngine.serialize(board)
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -248,7 +334,8 @@ class LocalStorage(context: Context) {
             customRows = cRows,
             customCols = cCols,
             customMines = cMines,
-            activeGameRaw = activeGameRaw
+            activeGameRaw = activeGameRaw,
+            savedEndgames = loadSavedEndgames()
         )
     }
 
@@ -273,6 +360,7 @@ class LocalStorage(context: Context) {
                 .putInt(prefix + "best_time", s.bestTimeSeconds ?: -1)
         }
         editor.putString(KEY_MATCH_HISTORY, BackupCodec.encodeMatchHistoryJson(effective.matchHistory))
+            .putString(KEY_SAVED_ENDGAMES, BackupCodec.encodeEndgameSlotsJson(effective.savedEndgames))
             .putString(KEY_THEME, effective.settings.theme.name)
             .putBoolean(KEY_CHORDING, effective.settings.chordingEnabled)
             .putBoolean(KEY_QUESTION_MARK, effective.settings.questionMarkEnabled)
@@ -307,6 +395,8 @@ class LocalStorage(context: Context) {
         private const val KEY_CUSTOM_COLS = "custom_cols"
         private const val KEY_CUSTOM_MINES = "custom_mines"
         private const val KEY_SAVED_GAME = "saved_active_game"
+        private const val KEY_SAVED_ENDGAMES = "saved_endgames_json"
+        private const val KEY_ACTIVE_SLOT_ID = "active_endgame_slot_id"
         private const val KEY_MATCH_HISTORY = "match_history_json"
         private const val KEY_AUTO_BACKUP_URI = "auto_backup_uri"
         private const val KEY_AUTO_BACKUP_NAME = "auto_backup_name"
